@@ -1,6 +1,12 @@
 # CHANGELOG
 
 ## 2026-12-02
+- **タブ移動・iOS 自動リロード時のやり直し防止（IndexedDB 自動保存・即座復元＋バックグラウンド省メモリ保護）**:
+  - [web/seed-vc-engine.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/seed-vc-engine.js) に `exportReference()` / `importReference()` を追加し、抽出済み参照特徴（約 2.5MB）をモデル再実行なしで復元可能にした。
+  - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) に `IndexedDB`（`vc-webgpu-state`）永続化を追加し、①抽出済み参照特徴（Seed-VC / FlowVC）、②選択中エンジン・ピッチ、③直前のオフライン変換済み WAV（25MB以下）を自動保存して、ページ再読み込み時に初期化完了と同時に自動復元するようにした（UI変更ゼロ）。
+  - `visibilitychange` ハンドラを追加し、タブがバックグラウンドへ回った際に省メモリモードの待機 ONNX セッションを即解放して iOS のタブ強制終了を抑止するとともに、タブ復帰時に停止した `AudioContext` を自動 `resume()` するようにした。
+  - Chrome WebGPU 実機検証（JSエラー 0件）：`?low_mem=1` で参照抽出・ピッチ変更後にページを強制再読み込みし、再抽出なしで参照音声（`内蔵テスト音声 (220Hz) (3.1秒 / 265fr・復元)`）とピッチが即座に自動復元され、そのままベンチマーク推論が完走（`rms=0.133, peak=0.349`）することを確認。
+  - 理由: iOS Safari 等でタブ移動やバックグラウンド復帰時にページが再読み込みされて参照音声の抽出や変換結果が消え、最初からやり直しになる不便を解消するため。
 - **iOS Safari の無音制限を一括解消（Web Audio 同期アンロック・AudioSession・48kHz自動リサンプル・ネイティブ `<audio>` ファイル再生）**:
   - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) に以下を実装（UI要素の変更ゼロ）：
     - `createUnlockedAudioContext()` を追加し、マイク開始・3秒録音・ファイル選択の最初の `await` より前（ユーザージェスチャ同期内）で `AudioContext` 生成＋無音1サンプル再生＋`resume()` を実行して iOS Safari の `suspended` 無音ロックを確実に解除。

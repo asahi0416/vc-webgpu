@@ -253,6 +253,107 @@
     appLog: document.getElementById("app-log"),
   };
 
+  const IDB_NAME = "vc-webgpu-state";
+  const IDB_STORE = "kv";
+
+  function openStateDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === "undefined") {
+        reject(new Error("IndexedDB unavailable"));
+        return;
+      }
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    });
+  }
+
+  async function idbGet(key) {
+    try {
+      const db = await openStateDb();
+      return await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readonly");
+        const req = tx.objectStore(IDB_STORE).get(key);
+        req.onsuccess = () => resolve(req.result ?? null);
+        req.onerror = () => resolve(null);
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function idbSet(key, value) {
+    try {
+      const db = await openStateDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch (_) {}
+  }
+
+  function savePrefs() {
+    idbSet("prefs", { engine: state.engine, pitchShift: state.pitchShift });
+  }
+
+  async function restoreReferenceForActiveEngine() {
+    if (hasReferenceReady()) return true;
+    if (state.engine === "seedvc" && state.seedvcReady && state.seedvcEngine) {
+      const saved = await idbGet("seedvc_ref");
+      if (saved && saved.data) {
+        const res = state.seedvcEngine.importReference(saved.data);
+        if (res) {
+          state.lastRefLabel = saved.label || "参照音声";
+          drawSpeakerEmbedding(res.embedding);
+          el.refStatus.textContent = `${state.lastRefLabel} (${res.seconds.toFixed(1)}秒 / ${res.frames}fr・復元)`;
+          el.refTime.textContent = "キャッシュ復元";
+          el.refNorm.textContent = `${res.frames} fr`;
+          log(`前回の参照音声を自動復元しました [${state.lastRefLabel}] (${res.seconds.toFixed(1)}秒 / ${res.frames}fr)`);
+          return true;
+        }
+      }
+    } else if (state.engine === "flow" && state.modelsReady) {
+      const saved = await idbGet("flow_ref");
+      if (saved && saved.emb) {
+        const emb = saved.emb instanceof Float32Array ? saved.emb : new Float32Array(saved.emb);
+        state.spkEmbData = emb;
+        state.lastRefLabel = saved.label || "参照音声";
+        drawSpeakerEmbedding(emb);
+        el.refStatus.textContent = `${state.lastRefLabel} (${Number(saved.seconds || 0).toFixed(1)}秒・復元)`;
+        el.refTime.textContent = "キャッシュ復元";
+        el.refNorm.textContent = Number(saved.l2Norm || 0).toFixed(4);
+        log(`前回の参照音声を自動復元しました [${state.lastRefLabel}]`);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function restoreLastConvertedAudio() {
+    const saved = await idbGet("last_converted");
+    if (!saved || !saved.wavBlob) return;
+    if (state.fileOutputUrl) {
+      URL.revokeObjectURL(state.fileOutputUrl);
+    }
+    state.fileOutputUrl = URL.createObjectURL(saved.wavBlob);
+    el.fileVcPlayer.playsInline = true;
+    el.fileVcPlayer.setAttribute("playsinline", "");
+    el.fileVcPlayer.src = state.fileOutputUrl;
+    el.fileVcPlayer.load();
+    el.fileVcDownload.href = state.fileOutputUrl;
+    el.fileVcDownload.download = saved.downloadName || "converted.wav";
+    el.fileVcOutput.hidden = false;
+    el.fileVcStatus.textContent = `✅ 前回の変換結果を復元しました (${Number(saved.durSec || 0).toFixed(1)}秒: ${saved.fileName || "audio"})`;
+  }
+
   function log(msg) {
     const ts = new Date().toLocaleTimeString("ja-JP", { hour12: false });
     el.appLog.textContent += `[${ts}] ${msg}\n`;
@@ -360,6 +461,10 @@
         el.refTime.textContent = `${res.buildMs.toFixed(1)} ms`;
         el.refNorm.textContent = `${res.frames} fr`;
         log(`Seed-VC 参照抽出完了 [${label}]: ${res.frames}フレーム (${res.seconds.toFixed(1)}秒, ${res.buildMs.toFixed(0)} ms)`);
+        const exported = state.seedvcEngine.exportReference();
+        if (exported) {
+          idbSet("seedvc_ref", { label, data: exported });
+        }
       }
       return null;
     }
@@ -418,6 +523,7 @@
       el.refNorm.textContent = l2Norm.toFixed(4);
       drawSpeakerEmbedding(emb);
       log(`話者抽出完了 [${label}]: ${elapsedMs.toFixed(2)} ms (L2=${l2Norm.toFixed(4)})`);
+      idbSet("flow_ref", { label, emb, seconds: usableLen / SAMPLE_RATE, l2Norm });
     }
     return emb;
   }
@@ -892,6 +998,14 @@
         el.perfRtf.textContent = (elapsedSec / Math.max(0.01, durSec)).toFixed(3);
         el.fileVcStatus.textContent = `✅ 変換完了 (${durSec.toFixed(1)}秒 / 処理${elapsedSec.toFixed(1)}秒) — 下のプレイヤーで再生できます`;
         log(`ファイル変換完了 [${file.name}]: ${durSec.toFixed(1)}秒 -> ${elapsedSec.toFixed(1)}秒`);
+        if (wavBlob.size <= 25 * 1024 * 1024) {
+          idbSet("last_converted", {
+            fileName: file.name,
+            downloadName: el.fileVcDownload.download,
+            wavBlob,
+            durSec,
+          });
+        }
         el.fileVcPlayer.play().catch(() => {
           // iOS Safari may require tapping the player play button after a long async conversion
         });
@@ -1525,6 +1639,7 @@
     el.pitchPresets.forEach((btn) => {
       btn.classList.toggle("active", parseFloat(btn.dataset.pitch) === state.pitchShift);
     });
+    savePrefs();
   }
 
   // Event Listeners
@@ -1629,6 +1744,7 @@
       flow: "Causal FlowVC",
     };
     log(`エンジン切替: ${labels[state.engine] || state.engine}`);
+    savePrefs();
     await initModels();
     if (state.lastRefAudio && state.extractedRefByEngine[state.engine] !== state.lastRefAudio) {
       try {
@@ -1642,6 +1758,26 @@
       } catch (err) {
         log(`参照自動抽出エラー: ${err.message}`);
       }
+    } else {
+      await restoreReferenceForActiveEngine();
+    }
+  });
+
+  // Tab switch / background protection (especially for iOS Safari):
+  // release idle ONNX sessions in low-memory mode when hidden so iOS is less likely to kill the tab,
+  // and resume suspended/interrupted AudioContext when returning to the tab.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (
+        state.seedvcEngine &&
+        state.seedvcEngine.lowMemoryMode &&
+        !state.isStreaming &&
+        !state.isConvertingFile
+      ) {
+        state.seedvcEngine.dispose().catch(() => {});
+      }
+    } else if (state.isStreaming && state.audioCtx && state.audioCtx.state !== "running") {
+      state.audioCtx.resume().catch(() => {});
     }
   });
 
@@ -1737,7 +1873,26 @@
       }
     });
   } else {
-    state.engine = (el.engineSelect && el.engineSelect.value) || "seedvc";
-    initModels();
+    (async () => {
+      const prefs = await idbGet("prefs");
+      if (prefs && prefs.engine && ["seedvc", "knn", "flow"].includes(prefs.engine)) {
+        state.engine = prefs.engine;
+        if (el.engineSelect) el.engineSelect.value = prefs.engine;
+      } else {
+        state.engine = (el.engineSelect && el.engineSelect.value) || "seedvc";
+      }
+      if (prefs && typeof prefs.pitchShift === "number" && Number.isFinite(prefs.pitchShift)) {
+        state.pitchShift = prefs.pitchShift;
+        el.pitchSlider.value = String(state.pitchShift);
+        const sign = state.pitchShift >= 0 ? "+" : "";
+        el.pitchValue.textContent = `${sign}${state.pitchShift.toFixed(1)} st`;
+        el.pitchPresets.forEach((btn) => {
+          btn.classList.toggle("active", parseFloat(btn.dataset.pitch) === state.pitchShift);
+        });
+      }
+      await initModels();
+      await restoreReferenceForActiveEngine();
+      await restoreLastConvertedAudio();
+    })();
   }
 })();

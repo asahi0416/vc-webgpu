@@ -1255,6 +1255,46 @@
       };
     }
 
+    exportReference() {
+      if (!this.ref) return null;
+      return {
+        mel2: this.ref.mel2,
+        T_prompt: this.ref.T_prompt,
+        style2: this.ref.style2,
+        promptCond: this.ref.promptCond,
+        f0Med: this.ref.f0Med,
+        sOriMean: this.ref.sOriMean,
+        sOriStd: this.ref.sOriStd,
+        seconds: this.ref.seconds,
+      };
+    }
+
+    importReference(saved) {
+      if (!saved || !saved.mel2 || !saved.style2 || !saved.promptCond || !saved.T_prompt) {
+        return null;
+      }
+      if (this.ref && this.ref.ditCache) {
+        this.ref.ditCache.clear();
+      }
+      const toF32 = (v) => (v instanceof Float32Array ? v : new Float32Array(v));
+      this.ref = {
+        mel2: toF32(saved.mel2),
+        T_prompt: Number(saved.T_prompt),
+        style2: toF32(saved.style2),
+        promptCond: toF32(saved.promptCond),
+        f0Med: Number(saved.f0Med || 0),
+        sOriMean: saved.sOriMean ? toF32(saved.sOriMean) : null,
+        sOriStd: saved.sOriStd ? toF32(saved.sOriStd) : null,
+        seconds: Number(saved.seconds || 0),
+        ditCache: new Map(),
+      };
+      return {
+        seconds: this.ref.seconds,
+        frames: this.ref.T_prompt,
+        embedding: this.ref.style2,
+      };
+    }
+
     async warmupShaders(winConfigs = [{ winFrames: 540, maxPromptFrames: 0, nSteps: 1, cfgRate: 0.4 }], onProgress = () => {}) {
       if (!this.ref || !this.hasWebGpu) return;
       for (const cfg of winConfigs) {
