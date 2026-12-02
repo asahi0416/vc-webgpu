@@ -50,6 +50,56 @@
     return Math.sqrt(sumSq / Math.max(1, arr.length));
   }
 
+  function isIOSDevice() {
+    if (typeof navigator === "undefined") return false;
+    const ua = navigator.userAgent || "";
+    return (
+      /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1)
+    );
+  }
+
+  function setIosAudioSession(type) {
+    try {
+      if (typeof navigator !== "undefined" && navigator.audioSession) {
+        navigator.audioSession.type = type;
+      }
+    } catch (_) {}
+  }
+
+  // Must be called synchronously inside a user gesture handler (before any await)
+  // so iOS Safari unlocks Web Audio playback hardware.
+  function createUnlockedAudioContext(preferredRate, sessionType = "play-and-record", preferNativeRateOnIos = true) {
+    setIosAudioSession(sessionType);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    let ctx;
+    if (isIOSDevice() && preferNativeRateOnIos) {
+      // iOS hardware is commonly locked to 48kHz; forcing 44.1k can yield silence on WebKit
+      try {
+        ctx = new AudioCtx({ latencyHint: "interactive" });
+      } catch (_) {
+        ctx = new AudioCtx();
+      }
+    } else {
+      try {
+        ctx = new AudioCtx({ sampleRate: preferredRate, latencyHint: "interactive" });
+      } catch (_) {
+        ctx = new AudioCtx();
+      }
+    }
+    try {
+      const silentBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const silentSrc = ctx.createBufferSource();
+      silentSrc.buffer = silentBuf;
+      silentSrc.connect(ctx.destination);
+      silentSrc.start(0);
+    } catch (_) {}
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    return ctx;
+  }
+
   function generateSyntheticReferenceAudio(seconds = REF_SECONDS, baseHz = 220.0) {
     const len = Math.floor(SAMPLE_RATE * seconds);
     const out = new Float32Array(len);
@@ -692,6 +742,28 @@
 
   async function handleSourceFileConvert(file) {
     if (!file || !activeModelsReady() || state.isConvertingFile) return;
+    const useOfflineFilePlayback =
+      isIOSDevice() ||
+      (state.engine === "seedvc" && state.seedvcEngine && state.seedvcEngine.lowMemoryMode) ||
+      location.search.includes("file_offline=1");
+
+    // Unlock iOS audio session synchronously inside the user gesture before any await
+    setIosAudioSession("playback");
+    if (el.fileVcPlayer) {
+      el.fileVcPlayer.playsInline = true;
+      el.fileVcPlayer.setAttribute("playsinline", "");
+    }
+    const preCtx = useOfflineFilePlayback
+      ? null
+      : createUnlockedAudioContext(
+          state.engine === "seedvc" && window.SeedVcEngine
+            ? window.SeedVcEngine.SAMPLE_RATE
+            : state.engine === "knn" && window.KnnVcEngine
+              ? window.KnnVcEngine.SAMPLE_RATE
+              : SAMPLE_RATE,
+          "playback"
+        );
+
     if (state.isStreaming) {
       await stopRealtimeVC();
     }
@@ -699,12 +771,131 @@
     state.isConvertingFile = true;
     state.fileAbort = false;
     el.srcFileInput.disabled = true;
-    el.fileVcStatus.textContent = `ループバック準備中: ${file.name}...`;
+    el.fileVcStatus.textContent = useOfflineFilePlayback
+      ? `音声変換準備中: ${file.name}...`
+      : `ループバック準備中: ${file.name}...`;
 
     try {
       if (!hasReferenceReady()) {
         el.fileVcStatus.textContent = "自動参照音声を準備中...";
         await extractSpeakerEmbedding(generateSyntheticReferenceAudio(), "自動テスト音声");
+      }
+
+      // On iOS Safari / low-memory mode, avoid WebKit's createMediaElementSource silent-PCM bug
+      // and real-time underruns by converting the decoded audio and playing via native <audio>.
+      if (useOfflineFilePlayback) {
+        if (el.fileLoopbackBar) el.fileLoopbackBar.hidden = true;
+        el.btnStopFileVc.hidden = false;
+        el.fileVcOutput.hidden = true;
+
+        let outAudio;
+        let outRate;
+        const t0 = performance.now();
+        if (state.engine === "seedvc") {
+          outRate = window.SeedVcEngine.SAMPLE_RATE;
+          el.fileVcStatus.textContent = `デコード中: ${file.name}...`;
+          const src44 = await decodeAudioFileToMono(file, outRate);
+          if (state.fileAbort) return;
+
+          state.seedvcEngine.resetStream();
+          const { condFull, T_full, srcEnv } = await state.seedvcEngine.precomputeSourceCond(
+            src44,
+            outRate,
+            { pitchShift: state.pitchShift },
+            (msg) => {
+              el.fileVcStatus.textContent = msg;
+            }
+          );
+          if (state.fileAbort) return;
+
+          const chunkFrames = 516; // ~6.0s chunks for clean quality & bounded memory
+          const totalChunks = Math.max(1, Math.ceil(T_full / chunkFrames));
+          const parts = [];
+          let totalOutLen = 0;
+          for (let c = 0; c < totalChunks; c++) {
+            if (state.fileAbort) return;
+            el.fileVcStatus.textContent = `音声変換中 (${c + 1}/${totalChunks})...`;
+            const conv = await state.seedvcEngine.convertCondWindow(
+              condFull,
+              T_full,
+              c * chunkFrames,
+              chunkFrames,
+              16,
+              8,
+              { steps: 1, cfgRate: 0.0, srcEnv },
+              (msg) => {
+                el.fileVcStatus.textContent = `(${c + 1}/${totalChunks}) ${msg}`;
+              }
+            );
+            parts.push(conv.audio);
+            totalOutLen += conv.audio.length;
+            state.totalChunks += 1;
+            el.perfChunks.textContent = String(state.totalChunks);
+            el.meterOut.style.width = `${Math.min(100, conv.rms * 350)}%`;
+            drawWaveforms(src44.subarray(c * chunkFrames * 512, (c + 1) * chunkFrames * 512), conv.audio);
+          }
+          const finalLen = Math.min(totalOutLen, src44.length);
+          outAudio = new Float32Array(finalLen);
+          let wOff = 0;
+          for (const p of parts) {
+            const take = Math.min(p.length, finalLen - wOff);
+            if (take > 0) {
+              outAudio.set(p.subarray(0, take), wOff);
+              wOff += take;
+            }
+          }
+        } else {
+          const isKnn = state.engine === "knn";
+          outRate = isKnn ? window.KnnVcEngine.SAMPLE_RATE : SAMPLE_RATE;
+          const chunkLen = isKnn ? window.KnnVcEngine.CHUNK : CHUNK_SAMPLES;
+          el.fileVcStatus.textContent = `デコード中: ${file.name}...`;
+          const srcMono = await decodeAudioFileToMono(file, outRate);
+          if (state.fileAbort) return;
+          if (isKnn) state.knnEngine.reset();
+          else state.cacheManager.reset();
+
+          const nChunks = Math.ceil(srcMono.length / chunkLen);
+          outAudio = new Float32Array(nChunks * chunkLen);
+          for (let c = 0; c < nChunks; c++) {
+            if (state.fileAbort) return;
+            const seg = new Float32Array(chunkLen);
+            const slice = srcMono.subarray(c * chunkLen, Math.min(srcMono.length, (c + 1) * chunkLen));
+            seg.set(slice, 0);
+            const outChunk = isKnn
+              ? await state.knnEngine.processChunk(seg)
+              : (await runStreamingChunk(seg)).outChunk;
+            outAudio.set(outChunk.subarray(0, Math.min(chunkLen, outChunk.length)), c * chunkLen);
+            if (c % 5 === 0) {
+              el.fileVcStatus.textContent = `音声変換中 (${c + 1}/${nChunks})...`;
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          }
+          outAudio = outAudio.subarray(0, srcMono.length);
+        }
+
+        if (state.fileAbort) return;
+        const wavBlob = encodeWavBlob(outAudio, outRate);
+        if (state.fileOutputUrl) {
+          URL.revokeObjectURL(state.fileOutputUrl);
+        }
+        state.fileOutputUrl = URL.createObjectURL(wavBlob);
+        el.fileVcPlayer.src = state.fileOutputUrl;
+        el.fileVcPlayer.load();
+        el.fileVcDownload.href = state.fileOutputUrl;
+        el.fileVcDownload.download = `converted_${file.name.replace(/\.[^.]+$/, "")}.wav`;
+        el.fileVcOutput.hidden = false;
+        el.btnStopFileVc.hidden = true;
+
+        const elapsedSec = (performance.now() - t0) / 1000;
+        const durSec = outAudio.length / outRate;
+        el.perfAvgMs.textContent = `${(elapsedSec * 1000).toFixed(0)} ms`;
+        el.perfRtf.textContent = (elapsedSec / Math.max(0.01, durSec)).toFixed(3);
+        el.fileVcStatus.textContent = `✅ 変換完了 (${durSec.toFixed(1)}秒 / 処理${elapsedSec.toFixed(1)}秒) — 下のプレイヤーで再生できます`;
+        log(`ファイル変換完了 [${file.name}]: ${durSec.toFixed(1)}秒 -> ${elapsedSec.toFixed(1)}秒`);
+        el.fileVcPlayer.play().catch(() => {
+          // iOS Safari may require tapping the player play button after a long async conversion
+        });
+        return;
       }
 
       if (state.fileInputUrl) {
@@ -714,6 +905,8 @@
 
       // Replace <audio> element so createMediaElementSource can bind cleanly to a new AudioContext
       const freshAudio = el.fileLoopbackAudio.cloneNode(false);
+      freshAudio.playsInline = true;
+      freshAudio.setAttribute("playsinline", "");
       freshAudio.src = state.fileInputUrl;
       freshAudio.loop = state.fileLoop;
       freshAudio.addEventListener("play", syncFilePlayPauseBtn);
@@ -726,12 +919,15 @@
       el.btnStopFileVc.hidden = false;
       el.fileVcOutput.hidden = true;
 
-      await startRealtimeVC({ mediaElement: freshAudio, fileName: file.name });
+      await startRealtimeVC({ mediaElement: freshAudio, fileName: file.name, preUnlockedCtx: preCtx });
       await freshAudio.play();
       syncFilePlayPauseBtn();
       el.fileVcStatus.textContent = `🔁 ループバック変換中: ${file.name}`;
       log(`ファイル入力ループバック開始 [${file.name}] (ループ: ${state.fileLoop ? "ON" : "OFF"})`);
     } catch (err) {
+      if (preCtx && state.audioCtx !== preCtx) {
+        try { await preCtx.close(); } catch (_) {}
+      }
       el.fileVcStatus.textContent = `再生エラー: ${err.message}`;
       log(`ファイルループバックエラー: ${err.message}`);
       await stopFilePlayback();
@@ -753,13 +949,22 @@
     el.btnRecordRef.disabled = true;
     el.btnRecordRef.textContent = "🔴 録音中 (3秒)...";
 
+    let recCtx = null;
     try {
+      recCtx = createUnlockedAudioContext(SAMPLE_RATE, "play-and-record", true);
+      const ctx = recCtx;
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { sampleRate: SAMPLE_RATE, echoCancellation: false, noiseSuppression: false },
+        audio: isIOSDevice()
+          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+          : { sampleRate: SAMPLE_RATE, echoCancellation: false, noiseSuppression: false },
       });
-      const ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      if (ctx.state === "suspended") await ctx.resume();
+      const recRate = ctx.sampleRate;
+      const targetRecSamples = Math.floor(recRate * REF_SECONDS);
       const source = ctx.createMediaStreamSource(stream);
       const recorder = ctx.createScriptProcessor(2048, 1, 1);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
       const chunks = [];
       let totalCollected = 0;
 
@@ -768,18 +973,21 @@
           const input = ev.inputBuffer.getChannelData(0);
           chunks.push(new Float32Array(input));
           totalCollected += input.length;
-          if (totalCollected >= REF_SAMPLES) {
+          if (totalCollected >= targetRecSamples) {
             resolve();
           }
         };
         source.connect(recorder);
-        recorder.connect(ctx.destination);
+        recorder.connect(silentGain);
+        silentGain.connect(ctx.destination);
       });
 
       recorder.disconnect();
+      silentGain.disconnect();
       source.disconnect();
       stream.getTracks().forEach((t) => t.stop());
       await ctx.close();
+      recCtx = null;
 
       const merged = new Float32Array(totalCollected);
       let offset = 0;
@@ -787,8 +995,12 @@
         merged.set(c, offset);
         offset += c.length;
       }
-      await extractSpeakerEmbedding(merged.subarray(0, REF_SAMPLES), "マイク録音");
+      await extractSpeakerEmbedding(merged.subarray(0, targetRecSamples), "マイク録音", true, recRate);
     } catch (err) {
+      if (recCtx) {
+        try { await recCtx.close(); } catch (_) {}
+      }
+      el.refStatus.textContent = `録音エラー: ${err.message}`;
       log(`録音エラー: ${err.message}`);
     } finally {
       state.isRecordingRef = false;
@@ -854,6 +1066,22 @@
       return;
     }
 
+    // Create & unlock AudioContext synchronously inside the user gesture (before any await)
+    // so iOS Safari never locks playback in "suspended" state.
+    const desiredRate =
+      state.engine === "seedvc" && window.SeedVcEngine
+        ? window.SeedVcEngine.SAMPLE_RATE
+        : state.engine === "knn" && window.KnnVcEngine
+          ? window.KnnVcEngine.SAMPLE_RATE
+          : SAMPLE_RATE;
+    const preCtx =
+      options.preUnlockedCtx ||
+      createUnlockedAudioContext(
+        desiredRate,
+        isFileMode ? "playback" : "play-and-record",
+        state.engine === "seedvc"
+      );
+
     try {
       if (!hasReferenceReady()) {
         await extractSpeakerEmbedding(generateSyntheticReferenceAudio(), "自動テスト音声");
@@ -863,16 +1091,25 @@
         const stream = isFileMode
           ? null
           : await navigator.mediaDevices.getUserMedia({
-              audio: {
-                channelCount: 1,
-                sampleRate: ctxRate,
-                echoCancellation: false,
-                noiseSuppression: false,
-                autoGainControl: false,
-              },
+              audio: isIOSDevice()
+                ? {
+                    channelCount: 1,
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                  }
+                : {
+                    channelCount: 1,
+                    sampleRate: ctxRate,
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                  },
             });
-        const ctx = new AudioContext({ sampleRate: ctxRate, latencyHint: "interactive" });
+        const ctx = preCtx;
         if (ctx.state === "suspended") await ctx.resume();
+        const inRate = ctx.sampleRate;
+        const needInputResample = inRate !== ctxRate;
         const source = isFileMode
           ? ctx.createMediaElementSource(mediaEl)
           : ctx.createMediaStreamSource(stream);
@@ -885,16 +1122,24 @@
         const rightMargin = state.seedvcEngine.streamRightSamples;  // 8 * 512 = 4,096 (~93ms)
         const needSamples = chunkSamples + rightMargin;
         // Zero-allocation circular ring buffer (avoids Array push/shift & per-callback Float32Array GC)
+        const procBufSize = proc.bufferSize || 4096;
         const maxQueued = isFileMode
           ? chunkSamples * 8 + rightMargin
           : chunkSamples * 2 + rightMargin;
-        const ringCap = maxQueued + 4096;
+        const ringCap = maxQueued + Math.max(4096, Math.ceil((procBufSize * ctxRate) / inRate) * 2);
         const ringBuf = new Float32Array(ringCap);
         let ringRead = 0;
         let ringWrite = 0;
         let ringCount = 0;
         let wakeConsumer = null;
         let lastMeterInMs = 0;
+        // Continuous phase state for resampling native hardware rate (e.g. iOS 48kHz -> 44.1kHz)
+        const rsStep = inRate / ctxRate;
+        let rsPos = 0.0;
+        let rsPrevSample = 0.0;
+        const rsScratch = needInputResample
+          ? new Float32Array(Math.ceil((procBufSize * ctxRate) / inRate) + 8)
+          : null;
 
         const wakeIfWaiting = () => {
           if (wakeConsumer) {
@@ -907,12 +1152,29 @@
 
         proc.onaudioprocess = (ev) => {
           if (!state.isStreaming) return;
-          const inp = ev.inputBuffer.getChannelData(0);
-          const n = inp.length;
+          const rawInp = ev.inputBuffer.getChannelData(0);
+          let inp = rawInp;
+          let n = rawInp.length;
+          if (needInputResample) {
+            let outCount = 0;
+            const rawLen = rawInp.length;
+            while (rsPos < rawLen) {
+              const i0 = Math.floor(rsPos);
+              const frac = rsPos - i0;
+              const s0 = i0 === 0 ? rsPrevSample : rawInp[i0 - 1];
+              const s1 = rawInp[i0];
+              rsScratch[outCount++] = s0 + (s1 - s0) * frac;
+              rsPos += rsStep;
+            }
+            rsPos -= rawLen;
+            rsPrevSample = rawInp[rawLen - 1];
+            inp = rsScratch;
+            n = outCount;
+          }
           const first = Math.min(n, ringCap - ringWrite);
           ringBuf.set(inp.subarray(0, first), ringWrite);
           if (first < n) {
-            ringBuf.set(inp.subarray(first), 0);
+            ringBuf.set(inp.subarray(first, n), 0);
           }
           ringWrite = (ringWrite + n) % ringCap;
           ringCount += n;
@@ -929,7 +1191,7 @@
           const nowMs = performance.now();
           if (nowMs - lastMeterInMs >= 66) {
             lastMeterInMs = nowMs;
-            const rms = computeRms(inp);
+            const rms = computeRms(rawInp);
             el.meterIn.style.width = `${Math.min(100, rms * 350)}%`;
           }
         };
@@ -947,7 +1209,9 @@
         el.btnToggleVc.classList.add("active-stop");
         if (!isFileMode) {
           el.fileVcStatus.textContent = "🎙️ Seed-VC リアルタイム変換中...";
-          log(`Seed-VC リアルタイムストリーミング開始 (SR: ${ctx.sampleRate} Hz, チャンク: 0.46s / 左文脈0.56s / 3sプロンプト)`);
+          log(
+            `Seed-VC リアルタイムストリーミング開始 (HW SR: ${inRate} Hz -> ${ctxRate} Hz, AudioCtx: ${ctx.state})`
+          );
         }
 
         const readRing = (dst, n, consume) => {
@@ -994,6 +1258,9 @@
                 elapsedMs = conv.elapsedMs;
               }
               if (!state.isStreaming || state.audioCtx !== ctx) break;
+              if (ctx.state === "suspended") {
+                try { await ctx.resume(); } catch (_) {}
+              }
               const now = ctx.currentTime;
               let playAudio = outAudio;
               if (nextPlayTime === 0) {
@@ -1041,16 +1308,23 @@
       const stream = isFileMode
         ? null
         : await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              sampleRate: ctxRate,
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
+            audio: isIOSDevice()
+              ? {
+                  channelCount: 1,
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                }
+              : {
+                  channelCount: 1,
+                  sampleRate: ctxRate,
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                  autoGainControl: false,
+                },
           });
 
-      const ctx = new AudioContext({ sampleRate: ctxRate, latencyHint: "interactive" });
+      const ctx = preCtx;
       await ctx.audioWorklet.addModule(isKnn ? "/web/knn-audio-worklet.js" : "/web/vc-audio-worklet.js");
 
       const source = isFileMode
@@ -1086,8 +1360,11 @@
 
       el.btnToggleVc.textContent = "⏹️ リアルタイム変換停止";
       el.btnToggleVc.classList.add("active-stop");
-      log(`リアルタイムVC開始 (AudioContext SR: ${ctx.sampleRate} Hz)`);
+      log(`リアルタイムVC開始 (AudioContext SR: ${ctx.sampleRate} Hz, state: ${ctx.state})`);
     } catch (err) {
+      if (preCtx && state.audioCtx !== preCtx) {
+        try { await preCtx.close(); } catch (_) {}
+      }
       log(`VC開始エラー: ${err.message}`);
       await stopRealtimeVC();
     }

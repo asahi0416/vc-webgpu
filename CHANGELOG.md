@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 2026-12-02
+- **iOS Safari の無音制限を一括解消（Web Audio 同期アンロック・AudioSession・48kHz自動リサンプル・ネイティブ `<audio>` ファイル再生）**:
+  - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) に以下を実装（UI要素の変更ゼロ）：
+    - `createUnlockedAudioContext()` を追加し、マイク開始・3秒録音・ファイル選択の最初の `await` より前（ユーザージェスチャ同期内）で `AudioContext` 生成＋無音1サンプル再生＋`resume()` を実行して iOS Safari の `suspended` 無音ロックを確実に解除。
+    - `navigator.audioSession.type`（`"play-and-record"` / `"playback"`）を設定し、iOS 17+ でのサイレントスイッチ無音や通話レシーバー切替を回避。
+    - iOS の Seed-VC マイク入力・3秒録音で `44.1kHz/24kHz` 強制指定をやめ、ハードウェアネイティブ周波数（48kHz 等）と可変 `proc.bufferSize`（1024〜4096）をそのまま受け入れ、連続位相リサンプラで `44.1kHz` へ変換してリングバッファへ供給（出力再生直前の `resume()` 保護も追加）。
+    - iOS / 省メモリモード時のファイル選択では WebKit の `createMediaElementSource` 無音バグを避け、`decodeAudioData` → 全区間変換 → WAV Blob 生成し、既存の `<audio id="file-vc-player" playsinline>` プレイヤーと WAV ダウンロードで確実に再生・保存できるよう改修。
+  - Node.js で 48kHz→44.1kHz 連続位相リサンプラの周波数一致（`440Hz`）とブロック境界クリックゼロ（`maxJump=0.0627`）を検証し、Chrome WebGPU 実機（`?low_mem=1&file_offline=1`）で実音声 `2.4秒` の変換〜`<audio>` プレイヤー出力・JSエラー 0件を確認。
+  - 理由: iOS Safari の Web Audio ユーザージェスチャ制限・AudioSession 制限・48kHz ハードウェア固定・`createMediaElementSource` 無音バグにより iPhone で音が出なかった問題を根本解消するため。
+
 ## 2026-11-27
 - **iPhone Safari の OOM リロード対策：使い終わった ONNX セッションの自動解放・省メモリモードを実装**:
   - iPhone Safari で `WebGPU シェーダ事前コンパイル中` に `未抽出`（HTML初期状態）へ戻る原因が、6モデル同時常駐（計 `1,211 MB`・展開ピーク約 2.5〜3 GB）による iOS WebKit の Jetsam メモリ制限タブリロードであることを特定。
