@@ -1065,13 +1065,16 @@
 
     let recCtx = null;
     try {
-      recCtx = createUnlockedAudioContext(SAMPLE_RATE, "play-and-record", true);
-      const ctx = recCtx;
+      setIosAudioSession("play-and-record");
+      // On iOS Safari, getUserMedia MUST be called BEFORE creating AudioContext,
+      // and simple { audio: true } avoids WebKit VoiceProcessingIO silent-mic bugs.
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: isIOSDevice()
-          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
+          ? true
           : { sampleRate: SAMPLE_RATE, echoCancellation: false, noiseSuppression: false },
       });
+      recCtx = createUnlockedAudioContext(SAMPLE_RATE, "play-and-record", true);
+      const ctx = recCtx;
       if (ctx.state !== "running") await ctx.resume();
       const recRate = ctx.sampleRate;
       const targetRecSamples = Math.floor(recRate * REF_SECONDS);
@@ -1180,21 +1183,26 @@
       return;
     }
 
-    // Create & unlock AudioContext synchronously inside the user gesture (before any await)
-    // so iOS Safari never locks playback in "suspended" state.
     const desiredRate =
       state.engine === "seedvc" && window.SeedVcEngine
         ? window.SeedVcEngine.SAMPLE_RATE
         : state.engine === "knn" && window.KnnVcEngine
           ? window.KnnVcEngine.SAMPLE_RATE
           : SAMPLE_RATE;
-    const preCtx =
-      options.preUnlockedCtx ||
-      createUnlockedAudioContext(
+
+    // On iOS Safari, creating/starting AudioContext BEFORE getUserMedia binds it to a playback-only
+    // audio unit and causes MediaStreamAudioSourceNode to output all zeros (silent mic).
+    // Therefore: for file mode (no mic), unlock AudioContext synchronously before awaits;
+    // for mic mode on iOS, call getUserMedia({ audio: true }) FIRST and then create AudioContext.
+    setIosAudioSession(isFileMode ? "playback" : "play-and-record");
+    let preCtx = options.preUnlockedCtx || null;
+    if (!preCtx && (isFileMode || !isIOSDevice())) {
+      preCtx = createUnlockedAudioContext(
         desiredRate,
         isFileMode ? "playback" : "play-and-record",
         true
       );
+    }
 
     try {
       if (!hasReferenceReady()) {
@@ -1206,12 +1214,7 @@
           ? null
           : await navigator.mediaDevices.getUserMedia({
               audio: isIOSDevice()
-                ? {
-                    channelCount: 1,
-                    echoCancellation: false,
-                    noiseSuppression: false,
-                    autoGainControl: true,
-                  }
+                ? true
                 : {
                     channelCount: 1,
                     sampleRate: ctxRate,
@@ -1220,41 +1223,34 @@
                     autoGainControl: false,
                   },
             });
-        const ctx = preCtx;
+        const ctx = preCtx || createUnlockedAudioContext(ctxRate, "play-and-record", true);
+        preCtx = ctx;
         if (ctx.state !== "running") await ctx.resume();
         const inRate = ctx.sampleRate;
         const needInputResample = inRate !== ctxRate;
         const source = isFileMode
           ? ctx.createMediaElementSource(mediaEl)
           : ctx.createMediaStreamSource(stream);
-        const proc = ctx.createScriptProcessor(1024, 1, 1);
         const silentGain = ctx.createGain();
-        // Non-zero tiny gain prevents iOS WebKit from pruning ScriptProcessorNode callbacks
+        // Non-zero tiny gain prevents iOS WebKit from pruning graph callbacks
         silentGain.gain.value = 1e-6;
 
         state.seedvcEngine.resetStream();
         const chunkSamples = state.seedvcEngine.streamChunkSamples; // 40 * 512 = 20,480 (~0.464s)
         const rightMargin = state.seedvcEngine.streamRightSamples;  // 8 * 512 = 4,096 (~93ms)
         const needSamples = chunkSamples + rightMargin;
-        // Zero-allocation circular ring buffer (avoids Array push/shift & per-callback Float32Array GC)
-        const procBufSize = proc.bufferSize || 4096;
         const maxQueued = isFileMode
           ? chunkSamples * 8 + rightMargin
           : chunkSamples * 2 + rightMargin;
-        const ringCap = maxQueued + Math.max(4096, Math.ceil((procBufSize * ctxRate) / inRate) * 2);
+        const ringCap = maxQueued + 16384;
         const ringBuf = new Float32Array(ringCap);
         let ringRead = 0;
         let ringWrite = 0;
         let ringCount = 0;
         let wakeConsumer = null;
         let lastMeterInMs = 0;
-        // Continuous phase state for resampling native hardware rate (e.g. iOS 48kHz -> 44.1kHz)
-        const rsStep = inRate / ctxRate;
-        let rsPos = 0.0;
-        let rsPrevSample = 0.0;
-        const rsScratch = needInputResample
-          ? new Float32Array(Math.ceil((procBufSize * ctxRate) / inRate) + 8)
-          : null;
+        let micCallbackCount = 0;
+        let micDiagPeak = 0;
 
         const wakeIfWaiting = () => {
           if (wakeConsumer) {
@@ -1265,27 +1261,9 @@
         };
         state.wakeSeedvcStream = wakeIfWaiting;
 
-        proc.onaudioprocess = (ev) => {
-          if (!state.isStreaming) return;
-          const rawInp = ev.inputBuffer.getChannelData(0);
-          let inp = rawInp;
-          let n = rawInp.length;
-          if (needInputResample) {
-            let outCount = 0;
-            const rawLen = rawInp.length;
-            while (rsPos < rawLen) {
-              const i0 = Math.floor(rsPos);
-              const frac = rsPos - i0;
-              const s0 = i0 === 0 ? rsPrevSample : rawInp[i0 - 1];
-              const s1 = rawInp[i0];
-              rsScratch[outCount++] = s0 + (s1 - s0) * frac;
-              rsPos += rsStep;
-            }
-            rsPos -= rawLen;
-            rsPrevSample = rawInp[rawLen - 1];
-            inp = rsScratch;
-            n = outCount;
-          }
+        const pushToRing44k = (inp, n, meterRms, blockPeak) => {
+          micCallbackCount += 1;
+          if (blockPeak > micDiagPeak) micDiagPeak = blockPeak;
           const first = Math.min(n, ringCap - ringWrite);
           ringBuf.set(inp.subarray(0, first), ringWrite);
           if (first < n) {
@@ -1293,7 +1271,6 @@
           }
           ringWrite = (ringWrite + n) % ringCap;
           ringCount += n;
-          // Drop oldest excess in O(1) so live latency stays bounded
           if (ringCount > maxQueued) {
             const excess = ringCount - maxQueued;
             ringRead = (ringRead + excess) % ringCap;
@@ -1302,31 +1279,102 @@
           if (ringCount >= needSamples) {
             wakeIfWaiting();
           }
-          // Throttle input meter DOM updates to ~15Hz instead of 43Hz audio callback rate
           const nowMs = performance.now();
           if (nowMs - lastMeterInMs >= 66) {
             lastMeterInMs = nowMs;
-            const rms = computeRms(rawInp);
-            el.meterIn.style.width = `${Math.min(100, rms * 350)}%`;
+            el.meterIn.style.width = `${Math.min(100, meterRms * 350)}%`;
           }
         };
-        source.connect(proc);
-        proc.connect(silentGain);
+
+        // Prefer AudioWorkletNode on mic capture (avoids iOS Safari ScriptProcessorNode silent-input bug)
+        let captureNode = null;
+        let captureMode = "ScriptProcessor";
+        if (!isFileMode && ctx.audioWorklet) {
+          try {
+            await ctx.audioWorklet.addModule("/web/seedvc-mic-worklet.js?v=20261207b");
+            const micWorklet = new AudioWorkletNode(ctx, "seedvc-mic-processor", {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+            });
+            micWorklet.port.onmessage = (ev) => {
+              if (!state.isStreaming) return;
+              const msg = ev.data;
+              if (msg && msg.type === "mic_block" && msg.samples) {
+                pushToRing44k(msg.samples, msg.samples.length, msg.rms, msg.peak || 0);
+              }
+            };
+            captureNode = micWorklet;
+            captureMode = "AudioWorklet";
+          } catch (awErr) {
+            log(`AudioWorklet 初期化フォールバック (ScriptProcessor使用): ${awErr.message}`);
+          }
+        }
+
+        if (!captureNode) {
+          const proc = ctx.createScriptProcessor(1024, 1, 1);
+          const procBufSize = proc.bufferSize || 4096;
+          const rsStep = inRate / ctxRate;
+          let rsPos = 0.0;
+          let rsPrevSample = 0.0;
+          const rsScratch = needInputResample
+            ? new Float32Array(Math.ceil((procBufSize * ctxRate) / inRate) + 8)
+            : null;
+          proc.onaudioprocess = (ev) => {
+            if (!state.isStreaming) return;
+            const rawInp = ev.inputBuffer.getChannelData(0);
+            let inp = rawInp;
+            let n = rawInp.length;
+            if (needInputResample) {
+              let outCount = 0;
+              const rawLen = rawInp.length;
+              while (rsPos < rawLen) {
+                const i0 = Math.floor(rsPos);
+                const frac = rsPos - i0;
+                const s0 = i0 === 0 ? rsPrevSample : rawInp[i0 - 1];
+                const s1 = rawInp[i0];
+                rsScratch[outCount++] = s0 + (s1 - s0) * frac;
+                rsPos += rsStep;
+              }
+              rsPos -= rawLen;
+              rsPrevSample = rawInp[rawLen - 1];
+              inp = rsScratch;
+              n = outCount;
+            }
+            let pk = 0;
+            for (let i = 0; i < rawInp.length; i++) {
+              const a = rawInp[i] < 0 ? -rawInp[i] : rawInp[i];
+              if (a > pk) pk = a;
+            }
+            pushToRing44k(inp, n, computeRms(rawInp), pk);
+          };
+          captureNode = proc;
+        }
+
+        source.connect(captureNode);
+        captureNode.connect(silentGain);
         silentGain.connect(ctx.destination);
 
         state.audioCtx = ctx;
         state.micStream = stream;
         state.micSource = source;
-        state.workletNode = proc;
+        state.workletNode = captureNode;
         state.isStreaming = true;
         state.isFileLoopback = isFileMode;
         el.btnToggleVc.textContent = "⏹️ リアルタイム変換停止";
         el.btnToggleVc.classList.add("active-stop");
         if (!isFileMode) {
           el.fileVcStatus.textContent = "🎙️ Seed-VC リアルタイム変換中...";
+          const track = stream && stream.getAudioTracks && stream.getAudioTracks()[0];
+          const tInfo = track ? `${track.readyState}/muted=${track.muted}` : "none";
           log(
-            `Seed-VC リアルタイムストリーミング開始 (HW SR: ${inRate} Hz -> ${ctxRate} Hz, AudioCtx: ${ctx.state})`
+            `Seed-VC リアルタイム開始 (${captureMode}, HW SR: ${inRate}Hz -> ${ctxRate}Hz, ctx=${ctx.state}, mic=${tInfo})`
           );
+          setTimeout(() => {
+            if (!state.isStreaming || state.audioCtx !== ctx) return;
+            const tNow = track ? `${track.readyState}/muted=${track.muted}` : "none";
+            log(`[MIC診断 1.2s] cb=${micCallbackCount} peak=${micDiagPeak.toFixed(4)} ctx=${ctx.state} mic=${tNow}`);
+          }, 1200);
         }
 
         const readRing = (dst, n, consume) => {
@@ -1432,12 +1480,7 @@
         ? null
         : await navigator.mediaDevices.getUserMedia({
             audio: isIOSDevice()
-              ? {
-                  channelCount: 1,
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: true,
-                }
+              ? true
               : {
                   channelCount: 1,
                   sampleRate: ctxRate,
@@ -1447,9 +1490,10 @@
                 },
           });
 
-      const ctx = preCtx;
+      const ctx = preCtx || createUnlockedAudioContext(ctxRate, isFileMode ? "playback" : "play-and-record", true);
+      preCtx = ctx;
       await ctx.audioWorklet.addModule(
-        isKnn ? "/web/knn-audio-worklet.js?v=20261207" : "/web/vc-audio-worklet.js?v=20261207"
+        isKnn ? "/web/knn-audio-worklet.js?v=20261207b" : "/web/vc-audio-worklet.js?v=20261207b"
       );
 
       const source = isFileMode
@@ -1461,9 +1505,13 @@
         outputChannelCount: [1],
       });
 
+      let awCbCount = 0;
+      let awMaxRms = 0;
       workletNode.port.onmessage = (event) => {
         const msg = event.data;
         if (msg && msg.type === "input_chunk") {
+          awCbCount += 1;
+          if (msg.inputRms > awMaxRms) awMaxRms = msg.inputRms;
           processAudioChunkQueued(msg.chunk, msg.inputRms);
         }
       };
@@ -1485,7 +1533,16 @@
 
       el.btnToggleVc.textContent = "⏹️ リアルタイム変換停止";
       el.btnToggleVc.classList.add("active-stop");
-      log(`リアルタイムVC開始 (AudioContext SR: ${ctx.sampleRate} Hz, state: ${ctx.state})`);
+      const track = stream && stream.getAudioTracks && stream.getAudioTracks()[0];
+      const tInfo = track ? `${track.readyState}/muted=${track.muted}` : "file";
+      log(`リアルタイムVC開始 (AudioWorklet, SR: ${ctx.sampleRate} Hz, ctx=${ctx.state}, mic=${tInfo})`);
+      if (!isFileMode) {
+        setTimeout(() => {
+          if (!state.isStreaming || state.audioCtx !== ctx) return;
+          const tNow = track ? `${track.readyState}/muted=${track.muted}` : "none";
+          log(`[MIC診断 1.2s] chunks=${awCbCount} maxRms=${awMaxRms.toFixed(4)} ctx=${ctx.state} mic=${tNow}`);
+        }, 1200);
+      }
     } catch (err) {
       if (preCtx && state.audioCtx !== preCtx) {
         try { await preCtx.close(); } catch (_) {}
@@ -1718,7 +1775,7 @@
   el.btnBypass.addEventListener("click", () => {
     state.bypass = !state.bypass;
     el.btnBypass.textContent = `🔀 バイパス: ${state.bypass ? "ON" : "OFF"}`;
-    if (state.workletNode) {
+    if (state.workletNode && state.workletNode.port) {
       state.workletNode.port.postMessage({ type: "set_bypass", value: state.bypass });
     }
     if (state.fileDryGain && state.fileWetGain && state.filePlayCtx) {
@@ -1736,8 +1793,9 @@
 
   el.btnResetCache.addEventListener("click", () => {
     if (state.knnEngine) state.knnEngine.reset();
+    if (state.seedvcEngine) state.seedvcEngine.resetStream();
     if (state.cacheManager) state.cacheManager.reset();
-    if (state.workletNode) state.workletNode.port.postMessage({ type: "reset" });
+    if (state.workletNode && state.workletNode.port) state.workletNode.port.postMessage({ type: "reset" });
     log("因果ストリーミングキャッシュをリセットしました。");
   });
 

@@ -1,6 +1,12 @@
 # CHANGELOG
 
 ## 2026-12-07
+- **iPhone Safari のマイク無音バグを根本修正（`getUserMedia` 先行化・`{ audio: true }` 化・Seed-VC マイク `AudioWorklet` 化・マイク診断ログ追加）**:
+  - [web/seedvc-mic-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/seedvc-mic-worklet.js) を新設し、非推奨 `ScriptProcessorNode` が iOS Safari で全ゼロ入力になるバグを回避する 48kHz→44.1kHz 連続リサンプル内蔵 `AudioWorkletProcessor`（`seedvc-mic-processor`）を実装（Node.js 48k→44.1k 検証で `438.5Hz / rms=0.354 / maxJump=0.0313` を確認）。
+  - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) で、iOS のマイク開始（`startRealtimeVC` / `record3SecReference`）は必ず **`getUserMedia({ audio: true })` の完了後に `AudioContext` を作成**する正規順序へ修正（先に `AudioContext` を起動すると WebKit の再生専用ユニットに固定され `MediaStreamAudioSourceNode` が無音になるバグを解消）。また、開始 1.2秒後に `[MIC診断 1.2s] cb=... peak=... ctx=... mic=...` を `#app-log` へ自動出力し、バイパス／キャッシュリセット時の `workletNode.port` 存在ガードも追加。
+  - [web/index.html](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/index.html) の `<script>` クエリを `?v=20261207b` へ更新（UI 変更ゼロ）。
+  - Chrome WebGPU 実機にて `?test=live_stream` 完走・`web/seedvc-mic-worklet.js` の HTTP 200 配信・JSエラー 0件を確認。
+  - 理由: iPhone Safari でリアルタイム変換開始時にマイク入力がゼロ（無音）になっていた 3大 WebKit マイク地雷を一括解消するため。
 - **iPhone Safari リアルタイム変換の無音対策（全エンジン 48kHz ネイティブ対応・WebKit 停止回避・キャッシュ刷新）**:
   - [web/vc-audio-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/vc-audio-worklet.js)（24kHz）と [web/knn-audio-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/knn-audio-worklet.js)（16kHz）に、iOS ハードウェアのネイティブ周波数（48kHz 等）とエンジン周波数間の連続双方向リサンプラを実装（Node.js 48kHz 往復テストで `440Hz` 一致・`rms=0.706〜0.707`・境界クリックゼロを確認）。
   - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) で全エンジンの iOS ネイティブ 48kHz 起動を有効化し、WebKit が `gain === 0` の `ScriptProcessorNode` を最適停止する問題を回避するため `silentGain.gain.value = 1e-6` へ変更。iOS マイク取得に `autoGainControl: true` を設定、`ctx.state !== "running"`（iOS 特有の `"interrupted"` 状態含む）での自動 `resume()` 復帰、および初回出力時の診断ログ（`[LIVE] 音声出力開始`）を追加。
