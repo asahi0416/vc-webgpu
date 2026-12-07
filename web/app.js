@@ -94,7 +94,7 @@
       silentSrc.connect(ctx.destination);
       silentSrc.start(0);
     } catch (_) {}
-    if (ctx.state === "suspended") {
+    if (ctx.state !== "running") {
       ctx.resume().catch(() => {});
     }
     return ctx;
@@ -1069,16 +1069,16 @@
       const ctx = recCtx;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: isIOSDevice()
-          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+          ? { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
           : { sampleRate: SAMPLE_RATE, echoCancellation: false, noiseSuppression: false },
       });
-      if (ctx.state === "suspended") await ctx.resume();
+      if (ctx.state !== "running") await ctx.resume();
       const recRate = ctx.sampleRate;
       const targetRecSamples = Math.floor(recRate * REF_SECONDS);
       const source = ctx.createMediaStreamSource(stream);
       const recorder = ctx.createScriptProcessor(2048, 1, 1);
       const silentGain = ctx.createGain();
-      silentGain.gain.value = 0;
+      silentGain.gain.value = 1e-6;
       const chunks = [];
       let totalCollected = 0;
 
@@ -1193,7 +1193,7 @@
       createUnlockedAudioContext(
         desiredRate,
         isFileMode ? "playback" : "play-and-record",
-        state.engine === "seedvc"
+        true
       );
 
     try {
@@ -1210,7 +1210,7 @@
                     channelCount: 1,
                     echoCancellation: false,
                     noiseSuppression: false,
-                    autoGainControl: false,
+                    autoGainControl: true,
                   }
                 : {
                     channelCount: 1,
@@ -1221,7 +1221,7 @@
                   },
             });
         const ctx = preCtx;
-        if (ctx.state === "suspended") await ctx.resume();
+        if (ctx.state !== "running") await ctx.resume();
         const inRate = ctx.sampleRate;
         const needInputResample = inRate !== ctxRate;
         const source = isFileMode
@@ -1229,7 +1229,8 @@
           : ctx.createMediaStreamSource(stream);
         const proc = ctx.createScriptProcessor(1024, 1, 1);
         const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
+        // Non-zero tiny gain prevents iOS WebKit from pruning ScriptProcessorNode callbacks
+        silentGain.gain.value = 1e-6;
 
         state.seedvcEngine.resetStream();
         const chunkSamples = state.seedvcEngine.streamChunkSamples; // 40 * 512 = 20,480 (~0.464s)
@@ -1343,6 +1344,7 @@
         const pieceBuf = new Float32Array(chunkSamples);
         const rightBuf = new Float32Array(rightMargin);
         let nextPlayTime = 0;
+        let loggedFirstLive = false;
         (async () => {
           while (state.isStreaming && state.audioCtx === ctx) {
             if (ringCount < needSamples) {
@@ -1356,12 +1358,14 @@
             const piece = pieceBuf;
             const rightCtx = rightBuf;
             try {
+              const inChunkRms = computeRms(piece);
               let outAudio;
               let outRms;
               let elapsedMs = 0;
+              let skippedSilence = false;
               if (state.bypass) {
                 outAudio = piece;
-                outRms = computeRms(piece);
+                outRms = inChunkRms;
               } else {
                 const conv = await state.seedvcEngine.convertChunkStream(
                   piece,
@@ -1370,9 +1374,10 @@
                 outAudio = conv.audio;
                 outRms = conv.rms;
                 elapsedMs = conv.elapsedMs;
+                skippedSilence = Boolean(conv.skippedSilence);
               }
               if (!state.isStreaming || state.audioCtx !== ctx) break;
-              if (ctx.state === "suspended") {
+              if (ctx.state !== "running") {
                 try { await ctx.resume(); } catch (_) {}
               }
               const now = ctx.currentTime;
@@ -1402,6 +1407,10 @@
               const durSec = outAudio.length / ctxRate;
               el.perfAvgMs.textContent = `${elapsedMs.toFixed(0)} ms`;
               el.perfRtf.textContent = (elapsedMs / 1000 / Math.max(0.01, durSec)).toFixed(3);
+              if (!loggedFirstLive && !skippedSilence) {
+                loggedFirstLive = true;
+                log(`[LIVE] 音声出力開始: inRms=${inChunkRms.toFixed(4)} outRms=${outRms.toFixed(4)} (${elapsedMs.toFixed(0)}ms, ctx=${ctx.state})`);
+              }
             } catch (err) {
               log(`Seed-VC ライブ変換エラー: ${err.message}`);
               break;
@@ -1427,7 +1436,7 @@
                   channelCount: 1,
                   echoCancellation: false,
                   noiseSuppression: false,
-                  autoGainControl: false,
+                  autoGainControl: true,
                 }
               : {
                   channelCount: 1,
@@ -1439,7 +1448,9 @@
           });
 
       const ctx = preCtx;
-      await ctx.audioWorklet.addModule(isKnn ? "/web/knn-audio-worklet.js" : "/web/vc-audio-worklet.js");
+      await ctx.audioWorklet.addModule(
+        isKnn ? "/web/knn-audio-worklet.js?v=20261207" : "/web/vc-audio-worklet.js?v=20261207"
+      );
 
       const source = isFileMode
         ? ctx.createMediaElementSource(mediaEl)
@@ -1461,7 +1472,7 @@
       source.connect(workletNode);
       workletNode.connect(ctx.destination);
 
-      if (ctx.state === "suspended") {
+      if (ctx.state !== "running") {
         await ctx.resume();
       }
 

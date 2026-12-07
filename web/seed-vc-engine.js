@@ -985,8 +985,8 @@
       return f0;
     }
 
-    async runRmvpe(wav16, label, onProgress) {
-      if (this.fcpeMelBank) {
+    async runRmvpe(wav16, label, onProgress, preferFastYin = false) {
+      if (this.fcpeMelBank && !preferFastYin) {
         try {
           onProgress(`FCPE 歌唱F0抽出中 (${label})...`);
           const { mel, nFrames } = this.computeFcpeMel(wav16);
@@ -1334,7 +1334,9 @@
       const tWhisperMs = performance.now() - tW0;
 
       const tY0 = performance.now();
-      const F0_alt = await this.runRmvpe(src16, "変換元", onProgress);
+      // In low-memory live streaming (iOS), use zero-RAM JS YIN (~10ms) to avoid reloading 41MB FCPE every chunk
+      const useFastYin = Boolean(this.lowMemoryMode && opts.isStream);
+      const F0_alt = await this.runRmvpe(src16, "変換元", onProgress, useFastYin);
       const tYinMs = performance.now() - tY0;
 
       if (pitchShift !== 0) {
@@ -1808,11 +1810,12 @@
       const xfade = Math.min(this.streamXfadeSamples, nNew);
       const rightCtx = opts.rightCtx || null;
 
-      // Silence gate to skip heavy GPU work during pauses
+      // Silence gate to skip heavy GPU work during pauses (gentler threshold on mobile/iOS mic input)
       let sumSq = 0;
       for (let i = 0; i < nNew; i++) sumSq += newChunk44[i] * newChunk44[i];
       const inRms = Math.sqrt(sumSq / Math.max(1, nNew));
-      if (inRms < 0.004) {
+      const silGate = this.lowMemoryMode ? 0.0015 : 0.004;
+      if (inRms < silGate) {
         const silent = new Float32Array(nNew);
         if (this.streamPrevTail) {
           for (let i = 0; i < xfade; i++) {

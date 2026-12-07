@@ -4,6 +4,7 @@
  * converted chunks back from a jitter ring buffer.
  */
 
+const TARGET_SR = 24000;
 const CHUNK_SAMPLES = 960; // 40ms @ 24kHz
 const RING_BUFFER_SIZE = 9600; // 400ms jitter ring buffer
 const PREROLL_SAMPLES = 960; // Wait for 1 full converted chunk before playback
@@ -21,6 +22,18 @@ class VCStreamProcessor extends AudioWorkletProcessor {
     this.outAvailable = 0;
     this.primed = false;
     this.bypass = false;
+
+    // Continuous resampler state when hardware AudioContext runs at native rate (e.g. iOS 48kHz -> 24kHz)
+    this.hwSr = typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : TARGET_SR;
+    this.needResample = this.hwSr !== TARGET_SR;
+    this.inStep = this.hwSr / TARGET_SR;
+    this.inPos = 0.0;
+    this.inPrev = 0.0;
+    this.outStep = TARGET_SR / this.hwSr;
+    this.outFrac = 0.0;
+    this.outCur = 0.0;
+    this.outNext = 0.0;
+    this.outHasPair = false;
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -44,6 +57,38 @@ class VCStreamProcessor extends AudioWorkletProcessor {
     this.outWritePos = 0;
     this.outAvailable = 0;
     this.primed = false;
+    this.inPos = 0.0;
+    this.inPrev = 0.0;
+    this.outFrac = 0.0;
+    this.outCur = 0.0;
+    this.outNext = 0.0;
+    this.outHasPair = false;
+  }
+
+  _pushInSample(s) {
+    this.inBuffer[this.inWritePos++] = s;
+    if (this.inWritePos >= CHUNK_SAMPLES) {
+      let sumSq = 0.0;
+      for (let j = 0; j < CHUNK_SAMPLES; j++) {
+        const v = this.inBuffer[j];
+        sumSq += v * v;
+      }
+      const inputRms = Math.sqrt(sumSq / CHUNK_SAMPLES);
+      const chunkCopy = new Float32Array(this.inBuffer);
+      this.port.postMessage(
+        { type: "input_chunk", chunk: chunkCopy, inputRms },
+        [chunkCopy.buffer]
+      );
+      this.inWritePos = 0;
+    }
+  }
+
+  _popOutSample() {
+    if (this.outAvailable <= 0) return 0;
+    const v = this.outRing[this.outReadPos];
+    this.outReadPos = (this.outReadPos + 1) % RING_BUFFER_SIZE;
+    this.outAvailable -= 1;
+    return v;
   }
 
   _pushOutputChunk(chunk) {
@@ -77,22 +122,22 @@ class VCStreamProcessor extends AudioWorkletProcessor {
 
     if (hasInput) {
       const inData = inputChannels[0];
-      for (let i = 0; i < inData.length; i++) {
-        this.inBuffer[this.inWritePos++] = inData[i];
-        if (this.inWritePos >= CHUNK_SAMPLES) {
-          let sumSq = 0.0;
-          for (let j = 0; j < CHUNK_SAMPLES; j++) {
-            const s = this.inBuffer[j];
-            sumSq += s * s;
-          }
-          const inputRms = Math.sqrt(sumSq / CHUNK_SAMPLES);
-          const chunkCopy = new Float32Array(this.inBuffer);
-          this.port.postMessage(
-            { type: "input_chunk", chunk: chunkCopy, inputRms },
-            [chunkCopy.buffer]
-          );
-          this.inWritePos = 0;
+      if (!this.needResample) {
+        for (let i = 0; i < inData.length; i++) {
+          this._pushInSample(inData[i]);
         }
+      } else {
+        const rawLen = inData.length;
+        while (this.inPos < rawLen) {
+          const i0 = Math.floor(this.inPos);
+          const frac = this.inPos - i0;
+          const s0 = i0 === 0 ? this.inPrev : inData[i0 - 1];
+          const s1 = inData[i0];
+          this._pushInSample(s0 + (s1 - s0) * frac);
+          this.inPos += this.inStep;
+        }
+        this.inPos -= rawLen;
+        this.inPrev = inData[rawLen - 1];
       }
 
       if (this.bypass && outPrimary) {
@@ -105,16 +150,41 @@ class VCStreamProcessor extends AudioWorkletProcessor {
     }
 
     if (outPrimary) {
-      if (this.primed && this.outAvailable >= frameCount) {
-        for (let i = 0; i < frameCount; i++) {
-          outPrimary[i] = this.outRing[this.outReadPos];
-          this.outReadPos = (this.outReadPos + 1) % RING_BUFFER_SIZE;
+      if (!this.needResample) {
+        if (this.primed && this.outAvailable >= frameCount) {
+          for (let i = 0; i < frameCount; i++) {
+            outPrimary[i] = this._popOutSample();
+          }
+        } else {
+          outPrimary.fill(0);
+          if (this.primed && this.outAvailable === 0) {
+            this.primed = false;
+          }
         }
-        this.outAvailable -= frameCount;
       } else {
-        outPrimary.fill(0);
-        if (this.primed && this.outAvailable === 0) {
-          this.primed = false;
+        const neededSrc = Math.ceil(frameCount * this.outStep) + 2;
+        if (this.primed && this.outAvailable >= neededSrc) {
+          if (!this.outHasPair) {
+            this.outCur = this._popOutSample();
+            this.outNext = this._popOutSample();
+            this.outFrac = 0.0;
+            this.outHasPair = true;
+          }
+          for (let i = 0; i < frameCount; i++) {
+            outPrimary[i] = this.outCur + (this.outNext - this.outCur) * this.outFrac;
+            this.outFrac += this.outStep;
+            while (this.outFrac >= 1.0) {
+              this.outFrac -= 1.0;
+              this.outCur = this.outNext;
+              this.outNext = this._popOutSample();
+            }
+          }
+        } else {
+          outPrimary.fill(0);
+          if (this.primed && this.outAvailable === 0) {
+            this.primed = false;
+            this.outHasPair = false;
+          }
         }
       }
 

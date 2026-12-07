@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 2026-12-07
+- **iPhone Safari リアルタイム変換の無音対策（全エンジン 48kHz ネイティブ対応・WebKit 停止回避・キャッシュ刷新）**:
+  - [web/vc-audio-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/vc-audio-worklet.js)（24kHz）と [web/knn-audio-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/knn-audio-worklet.js)（16kHz）に、iOS ハードウェアのネイティブ周波数（48kHz 等）とエンジン周波数間の連続双方向リサンプラを実装（Node.js 48kHz 往復テストで `440Hz` 一致・`rms=0.706〜0.707`・境界クリックゼロを確認）。
+  - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) で全エンジンの iOS ネイティブ 48kHz 起動を有効化し、WebKit が `gain === 0` の `ScriptProcessorNode` を最適停止する問題を回避するため `silentGain.gain.value = 1e-6` へ変更。iOS マイク取得に `autoGainControl: true` を設定、`ctx.state !== "running"`（iOS 特有の `"interrupted"` 状態含む）での自動 `resume()` 復帰、および初回出力時の診断ログ（`[LIVE] 音声出力開始`）を追加。
+  - [web/seed-vc-engine.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/seed-vc-engine.js) の省メモリライブ時に 41MB の `fcpe.onnx` 再読込を避けてゼロRAM・高速な純JS `YIN`（`12〜17ms`）を使うよう最適化し、モバイルマイク向け無音ゲート閾値を `0.004 → 0.0015` へ緩和。
+  - [web/index.html](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/index.html) の `<script>` 読み込みにキャッシュ回避クエリ `?v=20261207` を付与（UI 要素の変更ゼロ）。
+  - Chrome WebGPU 実機検証（JSエラー 0件）：通常 PC モード（`435〜457ms`）・省メモリモード（`?low_mem=1`, `Y:12〜17ms`, 5チャンク完走）ともにエラーゼロで正常動作を確認。
+  - 理由: 録音→停止方式にせず純粋なリアルタイム変換のまま、iPhone Safari 特有の 48kHz AudioWorklet 不一致・WebKit `ScriptProcessor` 無音停止・極小マイク音量・古い JS キャッシュによる無音原因を一括解消するため。
+
 ## 2026-12-02
 - **タブ移動・iOS 自動リロード時のやり直し防止（IndexedDB 自動保存・即座復元＋バックグラウンド省メモリ保護）**:
   - [web/seed-vc-engine.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/seed-vc-engine.js) に `exportReference()` / `importReference()` を追加し、抽出済み参照特徴（約 2.5MB）をモデル再実行なしで復元可能にした。
