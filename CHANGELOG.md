@@ -1,6 +1,16 @@
 # CHANGELOG
 
 ## 2026-12-07
+- **Windows / iOS / Android 全 OS 共通ネイティブアプリ版 (`native-app/`, Tauri v2 + Rust) を新規構築**:
+  - [native-app/crates/vc-core/](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/crates/vc-core/Cargo.toml) に全 OS 共通の純 Rust リアルタイム Seed-VC コアを新規実装：
+    - `dsp.rs`: 本番 Seed-VC と同一アルゴリズム（疎メルフィルタバンク・16×25 Whisper FFT・FCPE/YIN・Soft Active-frame AdaIN・最密連続参照区間自動選択・平滑包絡整合・SOLA 位相整合クロスフェード・Mulberry32 決定論ノイズ）。
+    - `engine.rs`: `ort 2.0.0-rc.15` による OS 別 GPU/NPU アクセラレータ自動選択（Windows DirectML / iOS・macOS CoreML / Android NNAPI / CPU フォールバック）と参照特徴キャッシュ永続化。
+    - `audio_io.rs`: `cpal 0.18` による全 OS 共通低遅延マイク入力＆スピーカー出力（ハードウェア周波数↔44.1kHz 連続位相リサンプル内蔵）＋`symphonia` デコード / `hound` WAV 保存。
+    - `models.rs`: ローカル `models/seedvc/` 自動検出＆不在時の Hugging Face Hub (`sakurailina/vc-web-models`) 自動ダウンロード・キャッシュ。
+  - [native-app/src-tauri/](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/src-tauri/Cargo.toml) と [native-app/ui/](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/ui/index.html) に Tauri v2 デスクトップ＆モバイル共通アプリシェル（`#[cfg_attr(mobile, tauri::mobile_entry_point)]`）・アイコン一式・レスポンシブ UI を作成（既存 `web/` への影響ゼロ）。
+  - [.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を追加し、Windows (`.exe`)・Android (`.apk`)・iOS (unsigned `.ipa`) の3 OS 同時自動ビルドに対応。
+  - Windows 実機検証：`cargo test -p vc-core` 3/3 合格、`vc-native.exe`（`35.37 MB`）リリースビルド成功、`e2e_verify` で実機 DirectML＋実音声（`参考音声.mp3` → `変換元音声.mp3`）の変換完了（`outputs/user_eval/native_rust_speech.wav`, `rms=0.0646, pk=0.4353`）と WASAPI デバイス検出を確認。
+  - 理由: Safari 等のブラウザ制約（1.5GB メモリ制限・マイク併用時の受話口固定）を根本回避しつつ、iOS / Windows / Android すべてを単一コードベースでネイティブ動作させるため。
 - **iPhone Safari のマイク無音バグを根本修正（`getUserMedia` 先行化・`{ audio: true }` 化・Seed-VC マイク `AudioWorklet` 化・マイク診断ログ追加）**:
   - [web/seedvc-mic-worklet.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/seedvc-mic-worklet.js) を新設し、非推奨 `ScriptProcessorNode` が iOS Safari で全ゼロ入力になるバグを回避する 48kHz→44.1kHz 連続リサンプル内蔵 `AudioWorkletProcessor`（`seedvc-mic-processor`）を実装（Node.js 48k→44.1k 検証で `438.5Hz / rms=0.354 / maxJump=0.0313` を確認）。
   - [web/app.js](file:///c:/Users/terus/Documents/antigravity/vc-iphone/web/app.js) で、iOS のマイク開始（`startRealtimeVC` / `record3SecReference`）は必ず **`getUserMedia({ audio: true })` の完了後に `AudioContext` を作成**する正規順序へ修正（先に `AudioContext` を起動すると WebKit の再生専用ユニットに固定され `MediaStreamAudioSourceNode` が無音になるバグを解消）。また、開始 1.2秒後に `[MIC診断 1.2s] cb=... peak=... ctx=... mic=...` を `#app-log` へ自動出力し、バイパス／キャッシュリセット時の `workletNode.port` 存在ガードも追加。

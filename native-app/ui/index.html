@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Seed-VC Native — Cross-Platform Real-Time Voice Changer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="title-group">
+        <h1>Seed-VC Native <span class="badge">Win / iOS / Android</span></h1>
+        <p class="subtitle">Rust + ONNX Runtime (DirectML / CoreML / NNAPI) 共通ネイティブ音声変換</p>
+      </div>
+      <div class="status-pills">
+        <div class="pill">
+          <span class="dot" id="dot-backend"></span>
+          <span id="status-backend">エンジン初期化中...</span>
+        </div>
+        <div class="pill">
+          <span class="dot" id="dot-model"></span>
+          <span id="status-model">モデル確認中...</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="grid-layout">
+      <section class="card">
+        <div class="card-header">
+          <span class="step-tag">STEP 1</span>
+          <h2>参照音声クローン (ゼロショット)</h2>
+        </div>
+        <p class="card-desc">変換先の声（WAV / MP3 / M4A / FLAC）を登録します。抽出結果は端末に保存され次回起動時に自動復元されます。</p>
+
+        <div class="btn-row">
+          <button id="btn-pick-ref" class="btn btn-secondary" disabled>📁 音声ファイル選択</button>
+          <button id="btn-record-ref" class="btn btn-secondary" disabled>🎙️ 3秒マイク録音</button>
+          <button id="btn-test-ref" class="btn btn-primary" disabled>⚡ テスト音声で抽出</button>
+        </div>
+
+        <div class="metric-strip">
+          <div class="metric-box">
+            <span class="metric-label">話者ステータス</span>
+            <span class="metric-value" id="ref-status">未抽出</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">抽出時間</span>
+            <span class="metric-value" id="ref-time">-- ms</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">フレーム数</span>
+            <span class="metric-value" id="ref-frames">--</span>
+          </div>
+        </div>
+
+        <canvas id="canvas-spk" width="560" height="80"></canvas>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <span class="step-tag">STEP 2</span>
+          <h2>ネイティブ リアルタイム音声変換</h2>
+        </div>
+        <p class="card-desc">OS ネイティブオーディオ (WASAPI / CoreAudio / AAudio) で低遅延入出力します。</p>
+
+        <div class="device-grid">
+          <label>
+            <span>入力マイク</span>
+            <select id="select-input"><option value="">デフォルト入力</option></select>
+          </label>
+          <label>
+            <span>出力スピーカー</span>
+            <select id="select-output"><option value="">デフォルト出力</option></select>
+          </label>
+        </div>
+
+        <div class="control-block">
+          <div class="slider-header">
+            <label for="pitch-slider">ピッチシフト (半音)</label>
+            <span id="pitch-value">+0.0 st</span>
+          </div>
+          <input type="range" id="pitch-slider" min="-12" max="12" step="0.5" value="0" />
+          <div class="preset-row">
+            <button class="chip pitch-preset" data-pitch="-12">-12</button>
+            <button class="chip pitch-preset" data-pitch="-5">-5</button>
+            <button class="chip pitch-preset active" data-pitch="0">0 (原音高)</button>
+            <button class="chip pitch-preset" data-pitch="5">+5</button>
+            <button class="chip pitch-preset" data-pitch="12">+12</button>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-toggle-vc" class="btn btn-accent" disabled>▶️ リアルタイム変換開始</button>
+          <button id="btn-bypass" class="btn btn-secondary" disabled>🔀 バイパス: OFF</button>
+          <button id="btn-convert-file" class="btn btn-secondary" disabled>📂 ファイル一括変換</button>
+        </div>
+
+        <div class="meters">
+          <div class="meter-row">
+            <span>Input</span>
+            <div class="meter-track"><div class="meter-fill" id="meter-in"></div></div>
+          </div>
+          <div class="meter-row">
+            <span>Output</span>
+            <div class="meter-track"><div class="meter-fill meter-out" id="meter-out"></div></div>
+          </div>
+        </div>
+
+        <canvas id="canvas-wave" width="560" height="100"></canvas>
+      </section>
+
+      <section class="card card-full">
+        <div class="card-header">
+          <span class="step-tag">STEP 3</span>
+          <h2>ネイティブ GPU 実機ベンチマーク &amp; ログ</h2>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-bench" class="btn btn-primary" disabled>🚀 1.0秒ベンチマーク実行</button>
+          <span id="bench-status" class="muted">初期化完了後に実行できます</span>
+        </div>
+
+        <div class="metric-grid">
+          <div class="metric-box">
+            <span class="metric-label">推論時間</span>
+            <span class="metric-value highlight" id="perf-ms">-- ms</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">RTF</span>
+            <span class="metric-value highlight" id="perf-rtf">--</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">処理チャンク</span>
+            <span class="metric-value" id="perf-chunks">0</span>
+          </div>
+        </div>
+
+        <div class="log-box" id="app-log"></div>
+      </section>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
