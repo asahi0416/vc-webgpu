@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-10
+- **フォルダ容量整理（32.2 GB → 14.0 GB / 約 18.2 GB 削減）**:
+  - 削除: Rust ビルド中間キャッシュ `native-app/target/`（5.1GB）、不採用の実験リポ `third_party/MeanVC2`・`knn-vc`・`free-svc`（約 7GB）、重複 HF キャッシュ `third_party/seed-vc/checkpoints`（約 4.8GB の一部）、未使用/バックアップ ONNX 6本（`rmvpe`・`dit_estimator_fp16`・`dit_student_fp16.onnx.bak_prog`・`bigvgan_fp16`・`whisper_small_enc_fp16`・`whisper_causal_fp16`、計約 1.4GB）、過去の試聴 WAV `outputs/`・一時診断 `scratch/`・`.pytest_cache`・`__pycache__`。
+  - 保持: 本番 ONNX 一式（`models/seedvc/` 1.2GB + `models/knn/` 0.5GB）、再エクスポート用 `checkpoints/`・`data/`、ソースコード、`.git`。
+  - Windows 実行ファイル一式（`vc-native.exe`・`vc_native_lib.dll`・`DirectML.dll`）は再ビルド不要なよう `native-app/dist/` へ退避（`.gitignore` 追加済み）。
+  - 理由: 実験用リポ・重複キャッシュ・ビルド中間物が蓄積しディスクを圧迫していたため。
+
 ## 2026-12-07
 - **Windows / iOS / Android 全 OS 共通ネイティブアプリ版 (`native-app/`, Tauri v2 + Rust) を新規構築**:
   - [native-app/crates/vc-core/](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/crates/vc-core/Cargo.toml) に全 OS 共通の純 Rust リアルタイム Seed-VC コアを新規実装：

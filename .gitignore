@@ -11,5 +11,6 @@ third_party/
 models/knn/
 models/seedvc/
 native-app/target/
+native-app/dist/
 native-app/src-tauri/gen/
 native-app/src-tauri/build/
