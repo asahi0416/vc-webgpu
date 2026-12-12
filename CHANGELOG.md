@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 2026-12-12
+- **GitHub Releases への自動公開・iOS/Android CI ビルド修正**:
+  - 原因確認: `.github/workflows/native-build.yml` に GitHub Release 作成ジョブがなく Actions Artifacts のみで終了していたこと、さらに Run `#47784616719` で `build-windows` は成功した一方、`build-android`（`setup-android@v3` の廃止パッケージ `tools` による失敗）と `build-ios`（`xcodegen` 未導入＋`productName` 由来の `.xcodeproj` / スキーム名不一致）が失敗していたことを確認。
+  - [.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を改修：
+    - `publish-release` ジョブ（`softprops/action-gh-release@v2`, `permissions: contents: write`）を追加し、ビルド成果物（Windows `.exe` / portable `.zip`・Android `.apk`・iOS unsigned `.ipa`）を GitHub Releases (`v0.1.0`) へ自動公開するよう対応。
+    - `build-android` を `android-actions/setup-android@v4`＋明示パッケージ指定（`platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.0.12077973`）へ更新し、`RECORD_AUDIO` / `MODIFY_AUDIO_SETTINGS` 権限追記と `gradlew` 実行権限付与を追加。
+    - `build-ios` に `brew install xcodegen` と動的な `.xcodeproj` / `_iOS` スキーム解決を追加し、[native-app/src-tauri/Info.ios.plist](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/src-tauri/Info.ios.plist) に `NSMicrophoneUsageDescription` を追加。
+  - 理由: GitHub の Releases ページから Windows / Android / iOS アプリを直接ダウンロードできるようにするため。
+
 ## 2026-12-10
 - **フォルダ容量整理（32.2 GB → 14.0 GB / 約 18.2 GB 削減）**:
   - 削除: Rust ビルド中間キャッシュ `native-app/target/`（5.1GB）、不採用の実験リポ `third_party/MeanVC2`・`knn-vc`・`free-svc`（約 7GB）、重複 HF キャッシュ `third_party/seed-vc/checkpoints`（約 4.8GB の一部）、未使用/バックアップ ONNX 6本（`rmvpe`・`dit_estimator_fp16`・`dit_student_fp16.onnx.bak_prog`・`bigvgan_fp16`・`whisper_small_enc_fp16`・`whisper_causal_fp16`、計約 1.4GB）、過去の試聴 WAV `outputs/`・一時診断 `scratch/`・`.pytest_cache`・`__pycache__`。
