@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Seed-VC Native",
+  "productName": "SeedVCNative",
   "version": "0.1.0",
   "identifier": "com.vcwebgpu.seedvcnative",
   "build": {

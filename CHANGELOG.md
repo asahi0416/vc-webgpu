@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-16
+- **iOS CI ビルド修正 (`build-ios`)**:
+  - Run `#48939634771` で `build-windows` / `build-android` / `publish-release` が成功し、`v0.1.0` へ Windows (`.exe` / `.zip`) と Android (`.apk`) が公開された一方、`build-ios` の `Init & Build Unsigned iOS App` が失敗したため以下を修正。
+  - [native-app/src-tauri/tauri.conf.json](file:///c:/Users/terus/Documents/antigravity/vc-iphone/native-app/src-tauri/tauri.conf.json): `productName` の空白（`"Seed-VC Native"`）を `"SeedVCNative"` へ変更し、`cargo-mobile2` / `xcodegen` / `xcodebuild` の空白入りパス・スキーム誤解釈を回避。
+  - [.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml): `build-ios` に `cocoapods` の導入、`cargo tauri ios init --ci -v`、`xcodebuild -list` フォールバックスキーム解決、`DEVELOPMENT_TEAM=""` を追加。
+
 ## 2026-12-12
 - **GitHub Releases への自動公開・iOS/Android CI ビルド修正**:
   - 原因確認: `.github/workflows/native-build.yml` に GitHub Release 作成ジョブがなく Actions Artifacts のみで終了していたこと、さらに Run `#47784616719` で `build-windows` は成功した一方、`build-android`（`setup-android@v3` の廃止パッケージ `tools` による失敗）と `build-ios`（`xcodegen` 未導入＋`productName` 由来の `.xcodeproj` / スキーム名不一致）が失敗していたことを確認。

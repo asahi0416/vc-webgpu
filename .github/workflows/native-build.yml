@@ -84,8 +84,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      - name: Install Apple Build Dependencies (XcodeGen)
-        run: brew install xcodegen
+      - name: Install Apple Build Dependencies (XcodeGen & CocoaPods)
+        run: |
+          brew install xcodegen cocoapods || true
+          which xcodegen pod cargo rustc
       - name: Install Tauri CLI v2
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init & Build Unsigned iOS App
@@ -93,11 +95,16 @@ jobs:
         env:
           CI: "true"
         run: |
-          cargo tauri ios init --ci
+          cargo tauri ios init --ci -v
+          ls -la gen/apple
           XCODEPROJ=$(find gen/apple -maxdepth 1 -name '*.xcodeproj' | head -n 1)
           echo "Found project: $XCODEPROJ"
+          xcodebuild -list -project "$XCODEPROJ"
           SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && /_iOS/{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
-          echo "Found scheme: $SCHEME"
+          if [ -z "$SCHEME" ]; then
+            SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+          fi
+          echo "Using scheme: $SCHEME"
           xcodebuild \
             -project "$XCODEPROJ" \
             -scheme "$SCHEME" \
@@ -108,6 +115,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
             clean build
           APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
           echo "Built app: $APP_PATH"
