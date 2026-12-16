@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-17
+- **iOS CI ビルドの `xcodebuild` exit code 65 対策**:
+  - Run `#49812558300` の `build-ios` ログで `debug-iphoneos` が参照され `PhaseScriptExecution` が `exit code 65` で停止していたため、[.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を更新：
+    - `/usr/local/bin` へ `$HOME/.cargo/bin`（`cargo`, `rustc`, `rustup`, `cargo-tauri`）のシンボリックリンクを作成し Xcode の隔離シェルからも参照可能化。
+    - `tauri-cli` 2.11+ 対応の `cargo tauri ios build --no-sign (--archive-only)` を優先利用し、`.ipa` / `.xcarchive` / `.app` のいずれも回収できるように対応。
+    - フォールバックの直接 `xcodebuild` 時は `-configuration` を大文字固定 `Release` ではなく `release` 等から自動検出し、失敗時は `error:` / `BUILD FAILED` 行のみを末尾へ抜粋出力するよう改善。
+
 ## 2026-12-16
 - **iOS CI ビルド修正 (`build-ios`)**:
   - Run `#48939634771` で `build-windows` / `build-android` / `publish-release` が成功し、`v0.1.0` へ Windows (`.exe` / `.zip`) と Android (`.apk`) が公開された一方、`build-ios` の `Init & Build Unsigned iOS App` が失敗したため以下を修正。

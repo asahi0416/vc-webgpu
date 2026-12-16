@@ -95,33 +95,95 @@ jobs:
         env:
           CI: "true"
         run: |
+          set -o pipefail
+          for bin in cargo rustc rustup cargo-tauri; do
+            if [ -x "$HOME/.cargo/bin/$bin" ]; then
+              sudo ln -sf "$HOME/.cargo/bin/$bin" "/usr/local/bin/$bin" || true
+            fi
+          done
           cargo tauri ios init --ci -v
-          ls -la gen/apple
-          XCODEPROJ=$(find gen/apple -maxdepth 1 -name '*.xcodeproj' | head -n 1)
-          echo "Found project: $XCODEPROJ"
-          xcodebuild -list -project "$XCODEPROJ"
-          SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && /_iOS/{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
-          if [ -z "$SCHEME" ]; then
-            SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+          if [ -f gen/apple/Podfile ]; then
+            (cd gen/apple && pod install)
           fi
-          echo "Using scheme: $SCHEME"
-          xcodebuild \
-            -project "$XCODEPROJ" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            clean build
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
-          echo "Built app: $APP_PATH"
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
-          zip -r seedvc-native-ios-unsigned.ipa Payload
+          ls -la gen/apple
+          HELP_OUT=$(cargo tauri ios build --help 2>&1 || true)
+          echo "$HELP_OUT"
+
+          set +e
+          if echo "$HELP_OUT" | grep -q -- '--no-sign'; then
+            EXTRA_ARGS=""
+            if echo "$HELP_OUT" | grep -q -- '--archive-only'; then
+              EXTRA_ARGS="--archive-only"
+            fi
+            echo "Running: cargo tauri ios build --no-sign $EXTRA_ARGS -v"
+            cargo tauri ios build --no-sign $EXTRA_ARGS -v 2>&1 | tee ios_build.log
+            RC=$?
+          else
+            XCODEPROJ=$(find gen/apple -maxdepth 1 -name '*.xcodeproj' | head -n 1)
+            WORKSPACE=$(find gen/apple -maxdepth 1 -name '*.xcworkspace' | head -n 1)
+            echo "Found project: $XCODEPROJ / workspace: $WORKSPACE"
+            xcodebuild -list -project "$XCODEPROJ"
+            SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && /_iOS/{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+            if [ -z "$SCHEME" ]; then
+              SCHEME=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Schemes:/{found=1; next} found && NF{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+            fi
+            CONF=$(xcodebuild -list -project "$XCODEPROJ" | awk '/Build Configurations:/{found=1; next} found && tolower($0) ~ /release/{gsub(/^[ \t]+|[ \t]+$/, ""); print; exit}')
+            if [ -z "$CONF" ]; then CONF="release"; fi
+            echo "Using scheme=$SCHEME configuration=$CONF"
+            if [ -n "$WORKSPACE" ]; then
+              TARGET_FLAG=(-workspace "$WORKSPACE")
+            else
+              TARGET_FLAG=(-project "$XCODEPROJ")
+            fi
+            xcodebuild \
+              "${TARGET_FLAG[@]}" \
+              -scheme "$SCHEME" \
+              -configuration "$CONF" \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              clean build 2>&1 | tee ios_build.log
+            RC=$?
+          fi
+          set -e
+
+          if [ "$RC" -ne 0 ]; then
+            echo "=== iOS Build Failed (RC=$RC) — Extracted Diagnostics ==="
+            if [ -f gen/apple/project.yml ]; then
+              echo "--- gen/apple/project.yml ---"
+              cat gen/apple/project.yml
+            fi
+            echo "--- Matching Error Lines ---"
+            grep -n -E "(error:|fatal error:|BUILD FAILED|PhaseScriptExecution|xcode-script|command not found|Signing|Provisioning|not found)" ios_build.log | tail -n 80 || true
+            echo "--- Tail of ios_build.log ---"
+            tail -n 60 ios_build.log || true
+            exit "$RC"
+          fi
+
+          IPA_PATH=$(find gen/apple build . -maxdepth 6 -type f -name '*.ipa' 2>/dev/null | head -n 1 || true)
+          if [ -n "$IPA_PATH" ]; then
+            echo "Built IPA: $IPA_PATH"
+            cp "$IPA_PATH" seedvc-native-ios-unsigned.ipa
+          else
+            APP_PATH=$(find gen/apple build -type d -name '*.app' 2>/dev/null | grep -i -E 'iphoneos|Products/Applications' | head -n 1 || true)
+            if [ -z "$APP_PATH" ]; then
+              APP_PATH=$(find . -type d -name '*.app' 2>/dev/null | head -n 1 || true)
+            fi
+            echo "Built app: $APP_PATH"
+            if [ -z "$APP_PATH" ]; then
+              find gen/apple build -maxdepth 5 2>/dev/null || true
+              echo "ERROR: No .app or .ipa bundle produced"
+              exit 1
+            fi
+            mkdir -p Payload
+            cp -R "$APP_PATH" Payload/
+            zip -r seedvc-native-ios-unsigned.ipa Payload
+          fi
+          ls -lh seedvc-native-ios-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: seedvc-native-ios-ipa
