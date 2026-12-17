@@ -1,11 +1,6 @@
 name: Build & Release Native App (Windows / iOS / Android)
 
 on:
-  push:
-    branches: [ main, master ]
-    paths:
-      - 'native-app/**'
-      - '.github/workflows/native-build.yml'
   workflow_dispatch:
 
 permissions:
