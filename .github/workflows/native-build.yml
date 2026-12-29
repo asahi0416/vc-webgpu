@@ -12,7 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Tauri CLI v2
+        id: cache-tauri
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-${{ runner.os }}-v2
       - name: Install Tauri CLI v2
+        if: steps.cache-tauri.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version "^2" --locked
       - name: Test vc-core
         working-directory: native-app
@@ -50,7 +57,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - name: Cache Tauri CLI v2
+        id: cache-tauri
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-${{ runner.os }}-v2
       - name: Install Tauri CLI v2
+        if: steps.cache-tauri.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init Android Project & Add Audio Permissions
         working-directory: native-app/src-tauri
@@ -83,7 +97,14 @@ jobs:
         run: |
           brew install xcodegen cocoapods || true
           which xcodegen pod cargo rustc
+      - name: Cache Tauri CLI v2
+        id: cache-tauri
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri*
+          key: tauri-cli-${{ runner.os }}-v2
       - name: Install Tauri CLI v2
+        if: steps.cache-tauri.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version "^2" --locked
       - name: Init & Build Unsigned iOS App
         working-directory: native-app/src-tauri
@@ -91,9 +112,13 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          for bin in cargo rustc rustup cargo-tauri; do
-            if [ -x "$HOME/.cargo/bin/$bin" ]; then
-              sudo ln -sf "$HOME/.cargo/bin/$bin" "/usr/local/bin/$bin" || true
+          for dir in /usr/local/bin /opt/homebrew/bin; do
+            if [ -d "$dir" ]; then
+              for bin in cargo rustc rustup cargo-tauri; do
+                if [ -x "$HOME/.cargo/bin/$bin" ]; then
+                  sudo ln -sf "$HOME/.cargo/bin/$bin" "$dir/$bin" || true
+                fi
+              done
             fi
           done
           cargo tauri ios init --ci -v

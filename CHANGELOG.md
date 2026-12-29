@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-29
+- **CI 高速化・iOS 再検証 (`native-build.yml`)**:
+  - Run `#49836298647` で `build-ios` が `macos-latest` ランナーの 15 分キュー待ちで `cancelled`（未実行）になっていたため、[.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を更新して再実行・検証を実施。
+  - 全 OS（Windows / Android / iOS）で `actions/cache@v4` による `~/.cargo/bin/cargo-tauri*` のキャッシュを導入し、`tauri-cli` 再ビルド時間（約 8 分半）を削減。
+  - `build-ios` で `/opt/homebrew/bin` にも Rust/Cargo ツールチェーンのシンボリックリンクを追加。
+
 ## 2026-12-17
 - **iOS CI ビルドの `xcodebuild` exit code 65 対策**:
   - Run `#49812558300` の `build-ios` ログで `debug-iphoneos` が参照され `PhaseScriptExecution` が `exit code 65` で停止していたため、[.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を更新：
