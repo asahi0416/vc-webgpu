@@ -122,7 +122,7 @@ jobs:
             fi
           done
           cargo tauri ios init --ci -v
-          if [ -f gen/apple/Podfile ]; then
+          if [ -f gen/apple/Podfile ] && grep -Eq '^\s*pod\s+' gen/apple/Podfile; then
             (cd gen/apple && pod install)
           fi
           ls -la gen/apple

@@ -1,6 +1,9 @@
 # CHANGELOG
 
 ## 2026-12-29
+- **iOS CI `Podfile` (`vc-native_macOS`) 失敗の修正**:
+  - Run `#52450150709`（`54c2aa4`）の生ログ確認により、`cargo tauri ios init --ci -v` 自体は成功していた一方、直後の無条件 `pod install` が空 `Podfile` 内の存在しない `vc-native_macOS` ターゲット参照で `exit code 1` 停止していたことを特定。
+  - [.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) で実際に `pod '...'` 依存宣言があるときのみ `pod install` を実行するよう修正。
 - **CI 高速化・iOS 再検証 (`native-build.yml`)**:
   - Run `#49836298647` で `build-ios` が `macos-latest` ランナーの 15 分キュー待ちで `cancelled`（未実行）になっていたため、[.github/workflows/native-build.yml](file:///c:/Users/terus/Documents/antigravity/vc-iphone/.github/workflows/native-build.yml) を更新して再実行・検証を実施。
   - 全 OS（Windows / Android / iOS）で `actions/cache@v4` による `~/.cargo/bin/cargo-tauri*` のキャッシュを導入し、`tauri-cli` 再ビルド時間（約 8 分半）を削減。
